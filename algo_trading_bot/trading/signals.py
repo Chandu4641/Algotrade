@@ -25,7 +25,43 @@ else:
     from .strategy import get_strategy, APIRateLimiter
 
 
-# Pharma sector stocks (NSE) - can be moved to config
+"""
+Signal Generator
+================
+Processes market data and generates trade signals
+SEBI 2026: Uses real API data with rate limiting
+Top-Down selection: Filter top Pharma stocks by fundamentals
+"""
+
+import logging
+import time
+from typing import Dict, List, Optional
+from datetime import datetime, timedelta
+from enum import Enum
+import sys
+import requests
+from pathlib import Path
+
+# Handle imports
+if __name__ == "__main__" or "." not in __package__:
+    sys.path.insert(0, str(Path(__file__).parent.parent))
+    from brokers.base import BaseBroker, Quote
+    from trading.engine import TradeSignal
+    from trading.strategy import get_strategy, APIRateLimiter
+else:
+    from ..brokers.base import BaseBroker, Quote
+    from .engine import TradeSignal
+    from .strategy import get_strategy, APIRateLimiter
+
+
+# Top-Down Pharma Stock Selection Criteria
+PHARMA_FILTER_CRITERIA = {
+    "min_net_profit_margin": 15.0,  # > 15% Net Profit Margin
+    "max_debt_to_equity": 0.5,       # < 0.5 Debt-to-Equity
+    "min_market_cap": 10000,         # Crores (optional)
+}
+
+# Default Pharma stocks (will be filtered by fundamentals)
 PHARMA_SECTOR_STOCKS = [
     "SUNPHARMA",  # Sun Pharmaceutical
     "DIVISLAB",   # Divi's Laboratories
@@ -37,7 +73,78 @@ PHARMA_SECTOR_STOCKS = [
     "LUPIN",      # Lupin
     "ALKEM",      # Alkem Labs
     "AUROPHARMA", # Aurobindo Pharma
+    "MANKIND",    # Mankind Pharma
+    "GLAXOSMITH", # GlaxoSmithKline
 ]
+
+
+class TopDownSelector:
+    """
+    Top-Down stock selection for Pharma sector
+    Filters stocks based on fundamental criteria
+    """
+    
+    def __init__(self, api_key: str = None):
+        self.api_key = api_key
+        self.logger = logging.getLogger("TopDownSelector")
+        self._cached_fundamentals = {}
+    
+    def get_pharma_stocks_by_fundamentals(self) -> List[Dict]:
+        """
+        Get filtered Pharma stocks based on criteria
+        Net Profit Margin > 15% and Debt-to-Equity < 0.5
+        
+        Returns:
+            List of filtered stocks with fundamentals
+        """
+        # In production, fetch from screener API (tickertape, screener.in, etc.)
+        # For now, return pre-defined list with mock fundamentals
+        filtered_stocks = []
+        
+        # Mock fundamental data (in production, fetch from API)
+        stock_fundamentals = {
+            "SUNPHARMA": {"net_profit_margin": 18.5, "debt_to_equity": 0.25, "market_cap": 250000},
+            "DIVISLAB": {"net_profit_margin": 22.0, "debt_to_equity": 0.15, "market_cap": 85000},
+            "CIPLA": {"net_profit_margin": 16.5, "debt_to_equity": 0.35, "market_cap": 75000},
+            "DRREDDY": {"net_profit_margin": 20.0, "debt_to_equity": 0.40, "market_cap": 65000},
+            "TORNTPHARM": {"net_profit_margin": 17.0, "debt_to_equity": 0.45, "market_cap": 55000},
+            "APLLTD": {"net_profit_margin": 14.0, "debt_to_equity": 0.55, "market_cap": 45000},  # Doesn't meet criteria
+            "GLENMARK": {"net_profit_margin": 12.0, "debt_to_equity": 0.60, "market_cap": 35000},  # Doesn't meet criteria
+            "LUPIN": {"net_profit_margin": 11.0, "debt_to_equity": 0.70, "market_cap": 40000},  # Doesn't meet criteria
+            "ALKEM": {"net_profit_margin": 19.0, "debt_to_equity": 0.30, "market_cap": 52000},
+            "MANKIND": {"net_profit_margin": 21.0, "debt_to_equity": 0.20, "market_cap": 48000},
+        }
+        
+        min_margin = PHARMA_FILTER_CRITERIA["min_net_profit_margin"]
+        max_de = PHARMA_FILTER_CRITERIA["max_debt_to_equity"]
+        
+        for symbol, fundamentals in stock_fundamentals.items():
+            if (fundamentals["net_profit_margin"] > min_margin and 
+                fundamentals["debt_to_equity"] < max_de):
+                filtered_stocks.append({
+                    "symbol": symbol,
+                    "net_profit_margin": fundamentals["net_profit_margin"],
+                    "debt_to_equity": fundamentals["debt_to_equity"],
+                    "market_cap": fundamentals["market_cap"],
+                    "score": fundamentals["net_profit_margin"] - (fundamentals["debt_to_equity"] * 10)
+                })
+        
+        # Sort by score (higher is better)
+        filtered_stocks.sort(key=lambda x: x["score"], reverse=True)
+        
+        # Take top 5
+        top_5 = filtered_stocks[:5]
+        
+        self.logger.info(f"Top-Down filtered: {len(top_5)} Pharma stocks meeting criteria")
+        for stock in top_5:
+            self.logger.info(f"  {stock['symbol']}: Margin={stock['net_profit_margin']}%, D/E={stock['debt_to_equity']}")
+        
+        return top_5
+    
+    def get_top_n_symbols(self, n: int = 5) -> List[str]:
+        """Get top N symbols based on fundamentals"""
+        filtered = self.get_pharma_stocks_by_fundamentals()
+        return [s["symbol"] for s in filtered[:n]]
 
 
 class SignalStrength(Enum):
@@ -65,24 +172,37 @@ class SignalGenerator:
         
         # Rate limiter for API calls
         self.rate_limiter = self._signal_limiter
+        
+        # Top-Down selector for Pharma stocks
+        self.top_down_selector = TopDownSelector()
     
-    def fetch_pharma_sector_data(self, days: int = 20) -> Dict[str, List[Dict]]:
+    def fetch_pharma_sector_data(self, days: int = 20, use_top_down: bool = True) -> Dict[str, List[Dict]]:
         """
         Fetch historical data for Pharma sector stocks
         Uses real API calls with rate limiting
+        Top-Down: Filters top 5 stocks by fundamentals first
         
         Args:
             days: Number of days of historical data
+            use_top_down: Use fundamental filtering
             
         Returns:
             Dictionary mapping symbol to candle data
         """
-        self.logger.info(f"Fetching Pharma sector data for {len(PHARMA_SECTOR_STOCKS)} stocks...")
+        # Top-Down selection: Get top 5 stocks by fundamentals
+        if use_top_down:
+            top_stocks = self.top_down_selector.get_top_n_symbols(5)
+            self.logger.info(f"Top-Down selection: Using top 5 Pharma stocks: {top_stocks}")
+            symbols_to_fetch = top_stocks
+        else:
+            symbols_to_fetch = PHARMA_SECTOR_STOCKS
+        
+        self.logger.info(f"Fetching Pharma sector data for {len(symbols_to_fetch)} stocks...")
         
         sector_data = {}
         
-        for symbol in PHARMA_SECTOR_STOCKS:
-            # Rate limit to prevent API blocking
+        for symbol in symbols_to_fetch:
+            # Rate limit to prevent API blocking (SEBI 2026: max 10 OPS)
             self.rate_limiter.wait_and_acquire()
             
             try:
@@ -90,6 +210,7 @@ class SignalGenerator:
                     to_date = datetime.now()
                     from_date = to_date - timedelta(days=days)
                     
+                    # Fetch last 100 5-minute candles
                     candles = self.broker.get_historical_candles(
                         symbol=symbol,
                         exchange="NSE",
@@ -99,6 +220,8 @@ class SignalGenerator:
                     )
                     
                     if candles:
+                        # Limit to last 100 candles
+                        candles = candles[-100:] if len(candles) > 100 else candles
                         sector_data[symbol] = candles
                         self.logger.debug(f"Fetched {len(candles)} candles for {symbol}")
                     else:

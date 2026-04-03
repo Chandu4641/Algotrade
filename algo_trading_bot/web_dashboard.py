@@ -2,6 +2,7 @@
 Web Dashboard Server
 ====================
 Simple web interface for the Algo Trading Bot
+Supports both live bot and test simulator modes
 """
 
 from flask import Flask, jsonify, render_template_string
@@ -23,12 +24,30 @@ dashboard_data = {
     "last_update": ""
 }
 
+# Test simulator reference
+_test_simulator = None
+
+def set_test_simulator(simulator):
+    """Set the test simulator for dashboard"""
+    global _test_simulator
+    _test_simulator = simulator
+
 def update_dashboard(data):
     """Update dashboard data - called by bot"""
     global dashboard_data
     dashboard_data.update(data)
 
-app.jinja_env.globals.update(dashboard_data=lambda: dashboard_data)
+def get_dashboard_data():
+    """Get dashboard data - checks for test simulator first"""
+    global dashboard_data, _test_simulator
+    
+    # If test simulator is running, use its data
+    if _test_simulator and _test_simulator.is_running:
+        return _test_simulator.get_dashboard_data()
+    
+    return dashboard_data
+
+app.jinja_env.globals.update(dashboard_data=lambda: get_dashboard_data())
 
 HTML_TEMPLATE = """
 <!DOCTYPE html>
@@ -380,7 +399,7 @@ def index():
 
 @app.route('/api/dashboard')
 def api_dashboard():
-    return jsonify(dashboard_data)
+    return jsonify(get_dashboard_data())
 
 @app.route('/api/update', methods=['POST'])
 def api_update():

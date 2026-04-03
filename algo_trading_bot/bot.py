@@ -399,6 +399,10 @@ class AlgoTradingBot:
             self.logger.error("Failed to connect to broker")
             return False
         
+        # CRITICAL: Recover open positions from broker on restart
+        # Check if any Rs.5000 trades are still open in broker account
+        self._recover_open_positions_from_broker()
+        
         # Authenticate (if required)
         if hasattr(self.broker, 'authenticate'):
             # For live trading, you'd need proper authentication
@@ -475,6 +479,99 @@ class AlgoTradingBot:
                 self.logger.info(f"Recovered position: {trade.symbol} x {trade.quantity}")
             except Exception as e:
                 self.logger.error(f"Failed to recover position: {e}")
+    
+    def _recover_open_positions_from_broker(self):
+        """
+        CRITICAL: On restart, check broker for any open positions
+        that may have been executed while bot was offline
+        Compares broker positions with database
+        """
+        self.logger.info("Checking broker for open positions...")
+        
+        try:
+            # Get positions from broker
+            if not hasattr(self.broker, 'get_positions'):
+                self.logger.warning("Broker doesn't support get_positions")
+                return
+            
+            broker_positions = self.broker.get_positions()
+            
+            if not broker_positions:
+                self.logger.info("No open positions in broker account")
+                return
+            
+            self.logger.info(f"Found {len(broker_positions)} positions in broker")
+            
+            # Get database positions
+            db_positions = []
+            if self.db:
+                db_positions = self.db.get_active_positions()
+            
+            db_symbols = {p['symbol'] for p in db_positions}
+            
+            # Check for new positions in broker not in database
+            for pos in broker_positions:
+                symbol = pos.symbol
+                quantity = pos.quantity
+                avg_price = pos.average_price
+                
+                # Check if this is a new position (not in database)
+                if symbol not in db_symbols:
+                    self.logger.warning(f"NEW POSITION DETECTED: {symbol} x {quantity} @ Rs.{avg_price}")
+                    
+                    # Check if it's a Rs.5000 trade
+                    trade_value = avg_price * quantity
+                    if trade_value <= 6000:  # Approximately Rs.5000
+                        self.logger.warning(f"Rs.5000 trade detected: {symbol}")
+                    
+                    # Add to trading engine
+                    from trading.engine import Trade, TradeSignal
+                    trade = Trade(
+                        symbol=symbol,
+                        exchange=pos.exchange if hasattr(pos, 'exchange') else "NSE",
+                        signal=TradeSignal.BUY,  # Assume long
+                        quantity=quantity,
+                        entry_price=avg_price,
+                        entry_time=datetime.now(),
+                        status="OPEN"
+                    )
+                    self.trading_engine.open_trades[symbol] = trade
+                    
+                    # Save to database
+                    if self.db:
+                        from utils.database import PositionRecord
+                        self.db.save_position(PositionRecord(
+                            symbol=symbol,
+                            exchange=pos.exchange if hasattr(pos, 'exchange') else "NSE",
+                            quantity=quantity,
+                            average_price=avg_price,
+                            current_price=avg_price,
+                            pnl=0,
+                            pnl_percent=0,
+                            product_type=pos.product_type if hasattr(pos, 'product_type') else "MIS",
+                            signal="BUY",
+                            entry_time=datetime.now().isoformat(),
+                            stop_loss=0,
+                            target=0,
+                            is_active=True
+                        ))
+            
+            # Check for positions closed in broker but still open in database
+            for db_pos in db_positions:
+                if db_pos['symbol'] not in [p.symbol for p in broker_positions]:
+                    self.logger.info(f"Position closed externally: {db_pos['symbol']}")
+                    # Update database
+                    if self.db:
+                        self.db.close_position(
+                            db_pos['symbol'], 
+                            db_pos.get('current_price', 0), 
+                            "BROKER_RECOVERY"
+                        )
+            
+            self.logger.info("Broker position recovery complete")
+            
+        except Exception as e:
+            self.logger.error(f"Error recovering broker positions: {e}")
     
     def _start_state_auto_save(self):
         """Start auto-save thread for state persistence"""
