@@ -14,6 +14,14 @@ import sys
 import os
 from pathlib import Path
 
+# Web Dashboard
+try:
+    from web_dashboard import start_dashboard_server, dashboard_data as web_dashboard_data
+    WEB_DASHBOARD_AVAILABLE = True
+except ImportError:
+    WEB_DASHBOARD_AVAILABLE = False
+    web_dashboard_data = None
+
 # Handle imports for both module and direct execution
 if __name__ == "__main__" or not __package__:
     # Running as script - add parent to path
@@ -525,6 +533,11 @@ class AlgoTradingBot:
         self.is_running = True
         self.notifier.notify_startup()
         
+        # Start web dashboard server
+        if WEB_DASHBOARD_AVAILABLE:
+            dashboard_url = start_dashboard_server(5000)
+            self.logger.info(f"Web Dashboard: {dashboard_url}")
+        
         # Display initial dashboard
         self._display_dashboard()
         
@@ -702,6 +715,45 @@ class AlgoTradingBot:
             
         except Exception as e:
             self.logger.error(f"Dashboard display error: {e}")
+        
+        # Update web dashboard with current data
+        if WEB_DASHBOARD_AVAILABLE and web_dashboard_data is not None:
+            try:
+                open_trades = self.trading_engine.open_trades if self.trading_engine else {}
+                trade_history = self.trading_engine.trade_history if self.trading_engine else []
+                is_open, market_status = self.signal_generator.check_market_hours()
+                
+                # Convert trade objects to dict for JSON
+                positions = []
+                for symbol, trade in open_trades.items():
+                    positions.append({
+                        "symbol": symbol,
+                        "quantity": trade.quantity,
+                        "entry_price": trade.entry_price,
+                        "current_price": trade.exit_price if trade.exit_price else trade.entry_price
+                    })
+                
+                trades = []
+                for trade in trade_history:
+                    trades.append({
+                        "signal": trade.signal.value,
+                        "quantity": trade.quantity,
+                        "symbol": trade.symbol,
+                        "entry_price": trade.entry_price,
+                        "pnl": trade.pnl
+                    })
+                
+                # Update web dashboard data
+                web_dashboard_data["is_running"] = self.is_running
+                web_dashboard_data["mode"] = self.trading_mode
+                web_dashboard_data["capital"] = self.risk_manager.current_capital if self.risk_manager else 0
+                web_dashboard_data["daily_pnl"] = self.trading_engine.daily_pnl if self.trading_engine else 0
+                web_dashboard_data["positions"] = positions
+                web_dashboard_data["trades"] = trades
+                web_dashboard_data["market_status"] = market_status
+                web_dashboard_data["last_update"] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            except Exception as e:
+                self.logger.error(f"Web dashboard update error: {e}")
         
         # Schedule overnight ML model retraining
         self.logger.info("Scheduling overnight model retraining...")
